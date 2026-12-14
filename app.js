@@ -1,0 +1,626 @@
+/* loop: one text box, a mind map that grows in place. Uses the model when a server is up, otherwise a local structurer. */
+
+const DX = 240;
+const VGAP = 46;
+
+const state = {
+  nodes: new Map(),
+  seq: 1,
+  view: { x: 0, y: 0, s: 1 },
+  pinMode: false,
+  busy: false,
+  engine: 'local',
+};
+
+const el = {
+  canvas: document.getElementById('canvas'),
+  world: document.getElementById('world'),
+  edges: document.getElementById('edges'),
+  nodes: document.getElementById('nodes'),
+  log: document.getElementById('log'),
+  input: document.getElementById('input'),
+  send: document.getElementById('send'),
+  status: document.getElementById('status'),
+  engine: document.getElementById('engine'),
+  empty: document.getElementById('empty'),
+  emptyText: document.getElementById('empty-text'),
+  statNodes: document.getElementById('stat-nodes'),
+};
+
+/* initial state */
+
+function seed() {
+  state.nodes.clear();
+  state.seq = 1;
+  state.nodes.set('root', {
+    id: 'root', label: '생각', parent: null, kind: 'root',
+    x: 0, y: 0, tx: 0, ty: 0, pinned: false, el: null,
+  });
+  el.nodes.innerHTML = '';
+  el.edges.innerHTML = '';
+  state.nodes.get('root').el = makeNodeEl(state.nodes.get('root'));
+  el.log.innerHTML = '';
+  el.empty.classList.remove('hide');
+  updateStat();
+  layout();
+}
+
+/* node DOM */
+
+function makeNodeEl(n) {
+  const d = document.createElement('div');
+  d.className = 'node';
+  d.dataset.id = n.id;
+  d.textContent = n.label;
+  d.addEventListener('click', (e) => {
+    e.stopPropagation();
+    n.pinned = !n.pinned;
+    if (n.pinned) { n.px = n.x; n.py = n.y; }
+    paint(n);
+    layout();
+  });
+  el.nodes.appendChild(d);
+  return d;
+}
+
+function paint(n) {
+  if (!n.el) return;
+  n.el.textContent = '';
+  n.el.appendChild(document.createTextNode(n.label));
+  n.el.className = 'node depth-' + Math.min(n.depth || 0, 4) +
+    (n.pinned ? ' pinned' : '');
+}
+
+function pulse(n) {
+  if (!n || !n.el) return;
+  n.el.classList.add('fresh');
+  setTimeout(() => n.el && n.el.classList.remove('fresh'), 400);
+}
+
+/* layout: tidy tree, split left and right */
+
+function childrenOf(id) {
+  const out = [];
+  for (const n of state.nodes.values()) if (n.parent === id) out.push(n);
+  return out;
+}
+
+function layout() {
+  const kids = new Map();
+  for (const n of state.nodes.values()) {
+    if (!kids.has(n.parent)) kids.set(n.parent, []);
+    kids.get(n.parent).push(n);
+  }
+  const root = state.nodes.get('root');
+  const d1 = kids.get('root') || [];
+  const right = [], left = [];
+  d1.forEach((n, i) => (i % 2 === 0 ? right : left).push(n));
+
+  const place = (n, depth, side, cur, seen) => {
+    if (seen.has(n.id)) return;
+    seen.add(n.id);
+    n.depth = depth;
+    const cs = (kids.get(n.id) || []).filter((c) => !seen.has(c.id));
+    if (!cs.length) {
+      n.tx = side * depth * DX;
+      n.ty = cur.y;
+      cur.y += VGAP;
+      return;
+    }
+    const start = cur.y;
+    for (const c of cs) place(c, depth + 1, side, cur, seen);
+    const end = cur.y - VGAP;
+    n.tx = side * depth * DX;
+    n.ty = (start + end) / 2;
+  };
+
+  const seen = new Set(['root']);
+  const curR = { y: 0 };
+  for (const n of right) place(n, 1, 1, curR, seen);
+  const curL = { y: 0 };
+  for (const n of left) place(n, 1, -1, curL, seen);
+
+  root.tx = 0;
+  const anchors = (kids.get('root') || []).map((n) => n.ty);
+  root.ty = anchors.length ? anchors.reduce((a, b) => a + b, 0) / anchors.length : 0;
+  root.depth = 0;
+
+  // Spread the edges leaving the root so they do not pile up on one point.
+  const top = kids.get('root') || [];
+  const mid = (top.length - 1) / 2;
+  top.forEach((n, i) => { n.oe = Math.max(-14, Math.min(14, (i - mid) * 4)); });
+
+  for (const n of state.nodes.values()) {
+    if (n.pinned && typeof n.px === 'number') { n.tx = n.px; n.ty = n.py; }
+    paint(n);
+  }
+  if (!state.fitted && state.nodes.size > 1) { state.fitted = true; requestAnimationFrame(fit); }
+  startTween();
+  updateStat();
+}
+
+/* animation */
+
+let raf = null;
+
+function startTween() {
+  if (raf) return;
+  raf = requestAnimationFrame(tick);
+}
+
+function tick() {
+  let moving = false;
+  for (const n of state.nodes.values()) {
+    const dx = n.tx - n.x;
+    const dy = n.ty - n.y;
+    if (Math.abs(dx) > 0.4 || Math.abs(dy) > 0.4) {
+      n.x += dx * 0.18;
+      n.y += dy * 0.18;
+      moving = true;
+    } else {
+      n.x = n.tx;
+      n.y = n.ty;
+    }
+    if (n.el) {
+      n.el.style.transform =
+        `translate(-50%,-50%) translate(${n.x.toFixed(1)}px,${n.y.toFixed(1)}px)`;
+    }
+  }
+  drawEdges();
+  raf = moving ? requestAnimationFrame(tick) : null;
+}
+
+function drawEdges() {
+  for (const n of state.nodes.values()) {
+    if (!n.parent) continue;
+    const p = state.nodes.get(n.parent);
+    if (!p) continue;
+    if (!n.edge) {
+      n.edge = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      n.edge.setAttribute('class', 'edge-d' + Math.min(n.depth || 1, 1));
+      el.edges.appendChild(n.edge);
+    }
+    const sy = p.y + (n.oe || 0);
+    const mid = (p.x + n.x) / 2;
+    n.edge.setAttribute('d',
+      `M ${p.x.toFixed(1)} ${sy.toFixed(1)} C ${mid.toFixed(1)} ${sy.toFixed(1)}, ${mid.toFixed(1)} ${n.y.toFixed(1)}, ${n.x.toFixed(1)} ${n.y.toFixed(1)}`);
+  }
+  for (const [id, n] of state.nodes) {
+    if (!n.parent && n.edge) { n.edge.remove(); n.edge = null; }
+    void id;
+  }
+}
+
+/* view: pan and zoom */
+
+function applyView() {
+  el.world.style.transform =
+    `translate(${state.view.x}px, ${state.view.y}px) scale(${state.view.s})`;
+}
+
+function bbox() {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const n of state.nodes.values()) {
+    const w = n.el ? n.el.offsetWidth : 140;
+    const h = n.el ? n.el.offsetHeight : 32;
+    minX = Math.min(minX, n.tx - w / 2);
+    maxX = Math.max(maxX, n.tx + w / 2);
+    minY = Math.min(minY, n.ty - h / 2);
+    maxY = Math.max(maxY, n.ty + h / 2);
+  }
+  return { minX, maxX, minY, maxY };
+}
+
+function fitTo(cap, soft) {
+  const rect = el.canvas.getBoundingClientRect();
+  if (!state.nodes.size) return;
+  const b = bbox();
+  const pad = 84;
+  const s = Math.min(
+    (rect.width - pad * 2) / Math.max(b.maxX - b.minX, 1),
+    (rect.height - pad * 2) / Math.max(b.maxY - b.minY, 1),
+    cap
+  );
+  const ns = Math.max(0.32, soft ? Math.min(state.view.s, s) : s);
+  state.view.s = ns;
+  state.view.x = rect.width / 2 - ((b.minX + b.maxX) / 2) * ns;
+  state.view.y = rect.height / 2 - ((b.minY + b.maxY) / 2) * ns;
+  applyView();
+}
+
+function fit() { fitTo(1.5, false); }
+
+function fitSoft() { fitTo(1.15, true); }
+
+let drag = null;
+
+el.canvas.addEventListener('pointerdown', (e) => {
+  if (e.target.closest('.node') || e.target.closest('#tools')) return;
+  if (state.selected) closeSource();
+  drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y };
+  el.canvas.classList.add('dragging');
+  el.canvas.setPointerCapture(e.pointerId);
+});
+
+el.canvas.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  state.view.x = drag.vx + (e.clientX - drag.x);
+  state.view.y = drag.vy + (e.clientY - drag.y);
+  applyView();
+});
+
+el.canvas.addEventListener('pointerup', () => {
+  drag = null;
+  el.canvas.classList.remove('dragging');
+});
+
+el.canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const rect = el.canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const old = state.view.s;
+  const s = Math.min(2.4, Math.max(0.28, old * Math.exp(-e.deltaY * 0.0015)));
+  state.view.x = mx - ((mx - state.view.x) * s) / old;
+  state.view.y = my - ((my - state.view.y) * s) / old;
+  state.view.s = s;
+  applyView();
+}, { passive: false });
+
+el.canvas.addEventListener('dblclick', (e) => {
+  if (e.target.closest('.node')) return;
+  fit();
+});
+
+document.querySelectorAll('#tools button').forEach((b) => {
+  b.addEventListener('click', () => {
+    const act = b.dataset.act;
+    if (act === 'fit') fit();
+    if (act === 'reset') {
+      seed();
+      state.fitted = false;
+      try { localStorage.removeItem('loop:map'); } catch {}
+    }
+    if (act === 'pin') {
+      state.pinMode = !state.pinMode;
+      b.setAttribute('aria-pressed', String(state.pinMode));
+    }
+  });
+});
+
+function saveState() {
+  try {
+    localStorage.setItem('loop:map', JSON.stringify({
+      seq: state.seq,
+      nodes: [...state.nodes.values()].map((n) => ({
+        id: n.id, label: n.label, parent: n.parent, kind: n.kind,
+      })),
+    }));
+  } catch {}
+}
+
+function restoreState() {
+  let data = null;
+  try { data = JSON.parse(localStorage.getItem('loop:map') || 'null'); } catch {}
+  if (!data || !Array.isArray(data.nodes) || data.nodes.length < 2) return false;
+  state.nodes.clear();
+  el.nodes.innerHTML = '';
+  el.edges.innerHTML = '';
+  for (const n of data.nodes) {
+    const node = {
+      id: n.id, label: n.label, parent: n.parent || null, kind: n.kind || 'idea',
+      x: 0, y: 0, tx: 0, ty: 0, pinned: false, el: null,
+    };
+    node.el = makeNodeEl(node);
+    state.nodes.set(node.id, node);
+  }
+  if (!state.nodes.has('root')) return false;
+  state.seq = Number(data.seq) || state.nodes.size;
+  el.empty.classList.add('hide');
+  layout();
+  requestAnimationFrame(fit);
+  return true;
+}
+
+/* applying changes */
+
+function applyDelta(delta) {
+  const touched = [];
+  if (delta.root_label) {
+    const r = state.nodes.get('root');
+    if (r) { r.label = String(delta.root_label).slice(0, 40); touched.push(r); }
+  }
+  for (const a of delta.added || []) {
+    if (!a || !a.id || !a.label) continue;
+    if (state.nodes.has(a.id)) continue;
+    const parent = state.nodes.has(a.parent_id) ? a.parent_id : 'root';
+    const n = {
+      id: a.id,
+      label: String(a.label).slice(0, 40),
+      parent,
+      kind: a.kind === 'question' || a.kind === 'todo' ? a.kind : 'idea',
+      x: state.nodes.get(parent) ? state.nodes.get(parent).x : 0,
+      y: state.nodes.get(parent) ? state.nodes.get(parent).y : 0,
+      tx: 0, ty: 0, pinned: false, el: null,
+    };
+    n.el = makeNodeEl(n);
+    state.nodes.set(n.id, n);
+    touched.push(n);
+    const m = /^n(\d+)$/.exec(a.id);
+    if (m) state.seq = Math.max(state.seq, Number(m[1]) + 1);
+  }
+
+  // moved is ignored. It stops the model from expressing "A is a B" as a parent move
+  // and shaking the map. Structure only changes through additions and merges.
+
+  for (const id of delta.removed || []) {
+    const n = state.nodes.get(id);
+    if (!n || n.id === 'root') continue;
+    for (const c of childrenOf(id)) c.parent = n.parent || 'root';
+    if (n.el) n.el.remove();
+    if (n.edge) n.edge.remove();
+    state.nodes.delete(id);
+  }
+
+  for (const n of touched) pulse(n);
+  el.empty.classList.add('hide');
+  layout();
+  saveState();
+  if (touched.length) setTimeout(fitSoft, 60);
+}
+
+function updateStat() {
+  el.statNodes.textContent = String(state.nodes.size);
+}
+
+/* local structurer */
+
+const STOP = new Set(('그리고 그래서 하지만 그러나 또한 그게 이거 저거 그것 이것 저것 대한 위한 있는 없는 한다 했다 좀 더 제일 가장 매우 정말 진짜 같은 우리 내가 네가 것 수 때 등 및 그 이 저 왜 뭐 어떻게 무엇 대해 통해 정도 부분 경우 이제 그냥 계속 다시 그리고 또 혹시 일단 먼저 나는 너는 제가').split(' '));
+
+const PARTICLES = ['으로서', '으로써', '에서는', '에게서', '이라고', '라는', '에서', '에게', '에는', '에도', '부터', '까지', '보다', '처럼', '만큼', '조차', '마저', '밖에', '이나', '라도', '과', '와', '은', '는', '이', '가', '을', '를', '에', '의', '도', '로', '만', '랑', '나', '께'];
+
+function strip(token) {
+  let t = token;
+  for (let i = 0; i < 2; i++) {
+    const p = PARTICLES.find((x) => t.length > x.length + 1 && t.endsWith(x));
+    if (!p) break;
+    t = t.slice(0, -p.length);
+  }
+  return t;
+}
+
+function keys(text) {
+  const out = [];
+  const raw = String(text).toLowerCase().replace(/[^0-9a-z가-힣\s]/g, ' ').split(/\s+/);
+  for (const w of raw) {
+    if (!w) continue;
+    if (/^[0-9]+$/.test(w)) continue;
+    const t = strip(w);
+    if (t.length < 2) continue;
+    if (STOP.has(t)) continue;
+    if (!out.includes(t)) out.push(t);
+  }
+  return out;
+}
+
+function splitUnits(text) {
+  return String(text)
+    .split(/[\n。！？!?]+|(?<=[.])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 1);
+}
+
+const NOUNISH = (t) => !/(는데|려면|되면|하면|하는|쓰는|모이는데|없다|있다|한다|한다)$/.test(t) && !/[는면데고지서야까]$/.test(t);
+
+function labelOf(unit) {
+  const toks = keys(unit);
+  if (!toks.length) return unit.slice(0, 12);
+  const picked = toks.filter(NOUNISH);
+  const use = (picked.length ? picked : toks).slice(0, 2);
+  let l = use.join(' ');
+  if (l.length > 18) l = l.slice(0, 18);
+  return l;
+}
+
+function kindOf(unit) {
+  if (/[?？]|인가|일까|할까/.test(unit)) return 'question';
+  if (/해야|할 것|체크|준비|마감|까지/.test(unit)) return 'todo';
+  return 'idea';
+}
+
+function localStructure(text, snapshot) {
+  const units = splitUnits(text);
+  const nodes = snapshot.nodes.map((n) => ({ ...n }));
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const held = byId.get('root');
+  let seq = snapshot.seq || 1;
+  const added = [];
+  const merges = [];
+  let rootLabel = null;
+
+  // When the map is empty and the root still holds the placeholder label, the first
+  // sentence becomes the topic. Input after that becomes nodes.
+  if (nodes.length === 1 && held && held.label === '생각' && units.length) {
+    rootLabel = labelOf(units[0]);
+    units.shift();
+  }
+
+  for (const u of units) {
+    const toks = keys(u);
+    if (!toks.length) continue;
+    const label = labelOf(u);
+
+    let best = null;
+    let bestScore = 0;
+    for (const n of nodes) {
+      if (n.id === 'root') continue;
+      if (n.label === label) { best = { exact: n }; break; }
+      const t = keys(n.label);
+      if (!t.length) continue;
+      const shared = toks.filter((x) => t.includes(x)).length;
+      const score = shared / Math.min(toks.length, 4);
+      if (score > bestScore) { bestScore = score; best = { node: n, score }; }
+    }
+    if (best && best.exact) { merges.push({ id: best.exact.id, text: label }); continue; }
+    if (label === (rootLabel || held.label)) continue;
+    const node = {
+      id: 'n' + seq++,
+      label,
+      parent_id: bestScore >= 0.34 && best.node ? best.node.id : 'root',
+      kind: kindOf(u),
+    };
+    nodes.push({ ...node, parent: node.parent_id });
+    byId.set(node.id, node);
+    added.push(node);
+  }
+
+  const parts = [];
+  if (added.length) parts.push(`${added.length}개 추가`);
+  if (merges.length) parts.push(`${merges.length}개 기존 노드에 합침`);
+  const notes = rootLabel ? `주제: ${rootLabel}` : '변경 없음';
+  return {
+    engine: 'local',
+    notes,
+    root_label: rootLabel,
+    added, moved: [], removed: [], merges,
+  };
+}
+
+/* model call */
+
+function snapshot() {
+  return {
+    root_id: 'root',
+    seq: state.seq,
+    nodes: [...state.nodes.values()].map((n) => ({
+      id: n.id, label: n.label, parent: n.parent || 'root', kind: n.kind || 'idea',
+    })),
+  };
+}
+
+/* conversation flow */
+
+function pushUser(text) {
+  const d = document.createElement('div');
+  d.className = 'msg-user';
+  d.textContent = text;
+  el.log.appendChild(d);
+  el.log.scrollTop = el.log.scrollHeight;
+}
+
+function pushSys(delta) {
+  const d = document.createElement('div');
+  d.className = 'msg-sys';
+  const parts = [];
+  if (delta.added && delta.added.length) {
+    const names = delta.added.map((a) => a.label).slice(0, 3).join(', ');
+    const more = delta.added.length > 3 ? ' 외 ' + (delta.added.length - 3) : '';
+    parts.push(`${delta.added.length}개 추가: ${names}${more}`);
+  }
+  if (delta.moved && delta.moved.length) parts.push(`${delta.moved.length}개 이동`);
+  if (delta.merges && delta.merges.length) parts.push(`${delta.merges.length}개 흡수`);
+  if (delta.removed && delta.removed.length) parts.push(`${delta.removed.length}개 삭제`);
+  d.innerHTML = '';
+  const b = document.createElement('b');
+  b.textContent = parts.join(', ') || '변경 없음';
+  d.appendChild(b);
+  if (delta.notes && delta.notes !== parts.join(', ') && delta.notes !== '변경 없음') {
+    const s = document.createElement('span');
+    s.className = 'chg';
+    s.textContent = '  ' + String(delta.notes).slice(0, 200);
+    d.appendChild(s);
+  }
+  el.log.appendChild(d);
+  el.log.scrollTop = el.log.scrollHeight;
+}
+
+async function send(text) {
+  const t = text.trim();
+  if (!t || state.busy) return;
+  state.busy = true;
+  el.send.disabled = true;
+  el.input.value = '';
+  pushUser(t);
+  el.status.textContent = '구조화 중';
+  state.turn += 1;
+  const src = { kind: 'chat', where: '대화 ' + state.turn, text: t.slice(0, 300) };
+  const delta = localStructure(t, snapshot());
+  applyDelta(delta);
+  pushSys(delta);
+  el.status.textContent = '';
+  state.busy = false;
+  el.send.disabled = false;
+}
+
+/* files */
+
+
+
+document.getElementById('composer').addEventListener('submit', (e) => {
+  e.preventDefault();
+  send(el.input.value);
+});
+
+el.input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    send(el.input.value);
+  }
+});
+
+/* boot */
+
+async function boot() {
+  seed();
+  try {
+    const r = await fetch('/api/health');
+    if (r.ok) {
+      const h = await r.json();
+      if (h.llm) {
+        state.engine = 'llm';
+        el.engine.textContent = h.model || 'llm';
+        el.engine.classList.add('remote');
+      } else {
+        el.engine.textContent = 'local (키 없음)';
+      }
+    }
+  } catch {
+    el.engine.textContent = 'local (서버 없음)';
+  }
+
+  const params = new URLSearchParams(location.search);
+  const demo = params.get('demo');
+  if (!demo) restoreState();
+  if (demo) {
+    const useLlm = demo === 'llm' && state.engine === 'llm';
+    if (!useLlm) {
+      state.engine = 'local';
+      el.engine.textContent = 'local (demo)';
+      el.engine.classList.remove('remote');
+    }
+    const samples = useLlm
+      ? [
+        '학생회에 의견은 많은데 처리 구조가 없다. 건의가 어디로 가는지 아무도 모른다.',
+        '선거 공약이 학기 중에 사라진다. 공약 진행 상황을 보여주는 대시보드가 필요하다.',
+        '익명성이 보장되면 참여율이 올라갈까? 익명 참여와 실명 검증을 어떻게 같이 둘까.',
+      ]
+      : [
+        '학생회에 의견은 많은데 처리 구조가 없다',
+        '건의는 모이는데 어디로 가는지 아무도 모른다. 교무실과 학생회 사이 창구가 필요하다.',
+        '선거 공약이 학기 중에 사라진다. 공약 진행 상황을 보여주는 대시보드가 필요하다.',
+        '익명성이 보장되면 참여율이 올라갈까? 익명 참여와 실명 검증을 어떻게 같이 둘까.',
+        '급식 만족도 조사를 매주 돌린다. 조사 결과가 반영되는지 아무도 모른다.',
+        '참여율을 올리려면 마찰을 줄여야 한다. 이미 쓰는 카톡 채널에서 바로 의견을 받아야 한다.',
+      ];
+    for (const s of samples) {
+      el.input.value = s;
+      await send(s);
+      await new Promise((res) => setTimeout(res, useLlm ? 600 : 260));
+    }
+    setTimeout(fit, 400);
+  }
+}
+
+window.__mindloop = { state, send, localStructure, applyDelta, layout, snapshot };
+
+boot();

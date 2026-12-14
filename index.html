@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>loop, 텍스트를 지도로</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<div id="app">
+
+  <main id="canvas">
+    <div id="world">
+      <svg id="edges" xmlns="http://www.w3.org/2000/svg"></svg>
+      <div id="nodes"></div>
+    </div>
+
+    <div id="hud">
+      <div class="brand">loop</div>
+      <div class="stat"><span id="stat-nodes">0</span> nodes</div>
+    </div>
+
+    <div id="empty">
+      <p id="empty-text">오른쪽에 무엇이든 적어.<br />지도가 그 자리에서 자란다.</p>
+    </div>
+
+    <div id="tools">
+      <button type="button" data-act="reset" title="지도를 비운다">초기화</button>
+      <button type="button" data-act="fit" title="전체를 화면에 맞춘다">맞춤</button>
+      <button type="button" data-act="pin" aria-pressed="false" title="노드를 클릭하면 그 자리에 고정된다">고정</button>
+    </div>
+  </main>
+
+  <aside id="chat">
+    <header>
+      <span id="engine">local</span>
+      <span id="status"></span>
+    </header>
+    <div id="log"></div>
+    <form id="composer" autocomplete="off">
+      <textarea id="input" rows="2" placeholder="생각나는 대로 적어. 문장이든, 메모 뭉치든."></textarea>
+      <button id="send" type="submit">보내기</button>
+    </form>
+  </aside>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>
