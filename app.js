@@ -324,8 +324,41 @@ function restoreState() {
 
 /* applying changes */
 
+function tokensOf(label) {
+  return new Set(keys(String(label)));
+}
+
+// Verbs already present in the root label are not turned into nodes.
+const META = new Set(['비교', '정리', '요약', '분석', '생각', '아이디어', '논의', '검토']);
+
+function subsetOf(a, b) {
+  if (!a.size || !b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+// Label containment decides the parent.
+// An existing concept is not duplicated; a narrower or wider concept hangs under it.
+// (If "car" exists and "car accident" arrives, it becomes a child, not a sibling.)
+function resolveParent(label, proposed) {
+  const nk = tokensOf(label);
+  if (!nk.size) return { parent: proposed, merge: null };
+  for (const n of state.nodes.values()) {
+    const ek = tokensOf(n.label);
+    if (!ek.size) continue;
+    if (subsetOf(nk, ek) && subsetOf(ek, nk)) {
+      if (n.parent === proposed) return { parent: null, merge: { id: n.id, text: label } };
+      continue;
+    }
+    if (n.id === 'root') continue;
+    if (subsetOf(ek, nk) || subsetOf(nk, ek)) return { parent: n.id, merge: null };
+  }
+  return { parent: proposed, merge: null };
+}
+
 function applyDelta(delta) {
   const touched = [];
+  const autoMerges = [];
   if (delta.root_label) {
     const r = state.nodes.get('root');
     if (r) { r.label = String(delta.root_label).slice(0, 40); touched.push(r); }
@@ -333,7 +366,10 @@ function applyDelta(delta) {
   for (const a of delta.added || []) {
     if (!a || !a.id || !a.label) continue;
     if (state.nodes.has(a.id)) continue;
-    const parent = state.nodes.has(a.parent_id) ? a.parent_id : 'root';
+    if (META.has(String(a.label).trim())) continue;
+    const res = resolveParent(a.label, state.nodes.has(a.parent_id) ? a.parent_id : 'root');
+    if (res.merge) { autoMerges.push(res.merge); continue; }
+    const parent = res.parent;
     const n = {
       id: a.id,
       label: String(a.label).slice(0, 40),
@@ -360,6 +396,12 @@ function applyDelta(delta) {
     if (n.el) n.el.remove();
     if (n.edge) n.edge.remove();
     state.nodes.delete(id);
+  }
+
+  if (autoMerges.length) delta.merges = (delta.merges || []).concat(autoMerges);
+
+  for (const g of delta.merges || []) {
+    pulse(state.nodes.get(g.id));
   }
 
   for (const n of touched) pulse(n);
@@ -498,6 +540,23 @@ function snapshot() {
   };
 }
 
+async function askServer(text) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const r = await fetch('/api/structure', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      
+      signal: ctrl.signal,
+    });
+    if (!r.ok) throw new Error('status ' + r.status);
+    return await r.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /* conversation flow */
 
 function pushUser(text) {
@@ -534,6 +593,28 @@ function pushSys(delta) {
   el.log.scrollTop = el.log.scrollHeight;
 }
 
+async function runStructure(text) {
+  let delta;
+  try {
+    if (state.engine !== 'local') delta = await askServer(text);
+    else delta = localStructure(text, snapshot());
+  } catch (err) {
+    el.status.textContent = '서버 실패, 로컬로';
+    delta = localStructure(text, snapshot());
+  }
+
+  // If the model left root_label empty on the first input, replace the placeholder
+  // with the real topic.
+  const rootNode = state.nodes.get('root');
+  if (rootNode && rootNode.label === '생각' && state.nodes.size === 1 && !delta.root_label) {
+    const guess = labelOf(text);
+    if (guess) delta.root_label = guess;
+  }
+
+  applyDelta(delta);
+  return delta;
+}
+
 async function send(text) {
   const t = text.trim();
   if (!t || state.busy) return;
@@ -544,8 +625,7 @@ async function send(text) {
   el.status.textContent = '구조화 중';
   state.turn += 1;
   const src = { kind: 'chat', where: '대화 ' + state.turn, text: t.slice(0, 300) };
-  const delta = localStructure(t, snapshot());
-  applyDelta(delta);
+  const delta = await runStructure(t);
   pushSys(delta);
   el.status.textContent = '';
   state.busy = false;
