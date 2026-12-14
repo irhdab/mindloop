@@ -68,7 +68,30 @@ function readBuffer(req, limit = 12_000_000) {
   });
 }
 
-const SYSTEM = `너는 사용자의 입력을 마인드맵으로 구조화하는 엔진이다. 반드시 JSON만 출력한다.
+const SCHEME_RULES = {
+  hierarchy: `정리 방식: 계층.
+- role은 노드의 층위다. 반드시 "대주제", "소주제", "개념어" 중 하나를 쓴다.
+- 대주제는 입력의 큰 축이다. root 바로 아래에 2~4개 붙인다.
+- 소주제는 대주제를 가르는 중간 개념이다. 대주제마다 2~4개.
+- 개념어는 소주제 아래의 구체 용어다. 소주제마다 2~4개.
+- 부모는 이 계층 규칙에 따라 추정해서 정한다. 입력에 없는 관계도 대주제, 소주제, 개념어 순서로 배치한다.`,
+  concept: `정리 방식: 개념어 중심.
+- 노드는 개념어 하나다. 문장이나 서술어를 라벨로 쓰지 않는다.
+- root는 가장 포괄적인 중심 개념어다.
+- role은 자식이 부모에 대해 갖는 관계다. "하위어", "상위어", "유의어", "반의어", "관련어" 중 하나를 쓴다.
+- 같은 관계의 개념어는 같은 부모 아래 형제로 묶는다.
+- 입력에 없는 유의어나 반의어는 개념어의 뜻이 분명할 때만 만든다.`,
+  compare: `정리 방식: 비교.
+- root는 비교 주제다.
+- role은 "대상", "축", "값" 중 하나를 쓴다.
+- 대상은 비교하는 항목이다. root 바로 아래에 2~5개.
+- 축은 비교 기준이다. 대상의 자식으로 붙이고, 대상마다 같은 축 이름을 반복해서 쓴다.
+- 값은 축 아래에 두는 짧은 판단이다. "공립", "사립", "3만원"처럼 값만 쓴다.`,
+};
+
+function buildSystem(scheme) {
+  const extra = SCHEME_RULES[scheme] || SCHEME_RULES.hierarchy;
+  return `너는 사용자의 입력을 마인드맵으로 구조화하는 엔진이다. 반드시 JSON만 출력한다.
 
 공통 규칙:
 1. 기존 노드의 id와 label은 바꾸지 않는다. 예외는 root 하나뿐이다.
@@ -82,17 +105,13 @@ const SYSTEM = `너는 사용자의 입력을 마인드맵으로 구조화하는
 9. 한 번에 최대 8개까지만 추가한다.
 10. notes는 한 문장, 한국어.
 
-정리 방식: 계층.
-- role은 노드의 층위다. 반드시 "대주제", "소주제", "개념어" 중 하나를 쓴다.
-- 대주제는 입력의 큰 축이다. root 바로 아래에 2~4개 붙인다.
-- 소주제는 대주제를 가르는 중간 개념이다. 대주제마다 2~4개.
-- 개념어는 소주제 아래의 구체 용어다. 소주제마다 2~4개.
-- 부모는 이 계층 규칙에 따라 추정해서 정한다. 입력에 없는 관계도 대주제, 소주제, 개념어 순서로 배치한다.
+${extra}
 
 출력 스키마:
 {"notes":"","root_label":"","added":[{"id":"n1","label":"","parent_id":"root","role":"","kind":"idea"}],"moved":[],"removed":[],"merges":[{"id":"","text":""}]}`;
+}
 
-async function structure(text, map) {
+async function structure(text, map, scheme) {
   const user = `현재 지도:\n${JSON.stringify(map)}\n\n새 입력:\n${text}`;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 28_000);
@@ -109,7 +128,7 @@ async function structure(text, map) {
         max_tokens: 900,
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: SYSTEM },
+          { role: 'system', content: buildSystem(scheme) },
           { role: 'user', content: user },
         ],
       }),
@@ -171,7 +190,8 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, 'application/json', JSON.stringify({ error: 'no text' }));
       }
       const map = body.map && Array.isArray(body.map.nodes) ? body.map : { nodes: [{ id: 'root', label: '생각', parent: null }] };
-      const out = await structure(body.text.slice(0, 4000), map);
+      const scheme = ['hierarchy', 'concept', 'compare'].includes(body.scheme) ? body.scheme : 'hierarchy';
+      const out = await structure(body.text.slice(0, 4000), map, scheme);
       return send(res, 200, 'application/json', JSON.stringify(out));
     } catch (err) {
       return send(res, 502, 'application/json', JSON.stringify({ error: String(err.message || err) }));

@@ -10,6 +10,7 @@ const state = {
   pinMode: false,
   busy: false,
   engine: 'local',
+  scheme: 'hierarchy',
 };
 
 const el = {
@@ -25,6 +26,12 @@ const el = {
   empty: document.getElementById('empty'),
   emptyText: document.getElementById('empty-text'),
   statNodes: document.getElementById('stat-nodes'),
+};
+
+const SCHEME_HINT = {
+  hierarchy: '대주제, 소주제, 개념어로 나눠 정리한다.',
+  concept: '개념어 사이의 상하, 반의, 유사 관계를 그린다.',
+  compare: '대상과 비교 축으로 나눠 정리한다.',
 };
 
 /* initial state */
@@ -43,6 +50,7 @@ function seed() {
   el.empty.classList.remove('hide');
   updateStat();
   layout();
+  if (typeof syncSchemeButtons === 'function') syncSchemeButtons();
 }
 
 /* node DOM */
@@ -63,9 +71,24 @@ function makeNodeEl(n) {
   return d;
 }
 
+function nodeRole(n) {
+  if (n.role) return n.role;
+  if (state.scheme === 'hierarchy' && n.depth >= 1) {
+    return n.depth === 1 ? '대주제' : n.depth === 2 ? '소주제' : '개념어';
+  }
+  return '';
+}
+
 function paint(n) {
   if (!n.el) return;
   n.el.textContent = '';
+  const role = nodeRole(n);
+  if (role) {
+    const s = document.createElement('span');
+    s.className = 'role';
+    s.textContent = role;
+    n.el.appendChild(s);
+  }
   n.el.appendChild(document.createTextNode(n.label));
   n.el.className = 'node depth-' + Math.min(n.depth || 0, 4) +
     (n.pinned ? ' pinned' : '');
@@ -272,6 +295,32 @@ el.canvas.addEventListener('dblclick', (e) => {
   fit();
 });
 
+document.querySelectorAll('#schemes button').forEach((b) => {
+  b.addEventListener('click', () => {
+    const next = b.dataset.scheme;
+    if (next === state.scheme) return;
+    if (state.nodes.size > 1) {
+      const ok = confirm('정리 방식을 바꾸면 지도가 새로 시작된다. 계속할까?');
+      if (!ok) return;
+    }
+    state.scheme = next;
+    syncSchemeButtons();
+    seed();
+    state.fitted = false;
+    try { localStorage.removeItem('loop:map'); } catch {}
+  });
+});
+
+function syncSchemeButtons() {
+  document.querySelectorAll('#schemes button').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b.dataset.scheme === state.scheme));
+  });
+  if (el.emptyText) {
+    el.emptyText.innerHTML = '오른쪽에 무엇이든 적어.<br />' +
+      (SCHEME_HINT[state.scheme] || SCHEME_HINT.hierarchy);
+  }
+}
+
 document.querySelectorAll('#tools button').forEach((b) => {
   b.addEventListener('click', () => {
     const act = b.dataset.act;
@@ -292,8 +341,9 @@ function saveState() {
   try {
     localStorage.setItem('loop:map', JSON.stringify({
       seq: state.seq,
+      scheme: state.scheme,
       nodes: [...state.nodes.values()].map((n) => ({
-        id: n.id, label: n.label, parent: n.parent, kind: n.kind,
+        id: n.id, label: n.label, parent: n.parent, role: n.role || '', kind: n.kind,
       })),
     }));
   } catch {}
@@ -306,9 +356,11 @@ function restoreState() {
   state.nodes.clear();
   el.nodes.innerHTML = '';
   el.edges.innerHTML = '';
+  if (['hierarchy', 'concept', 'compare'].includes(data.scheme)) state.scheme = data.scheme;
+  syncSchemeButtons();
   for (const n of data.nodes) {
     const node = {
-      id: n.id, label: n.label, parent: n.parent || null, kind: n.kind || 'idea',
+      id: n.id, label: n.label, parent: n.parent || null, role: n.role || '', kind: n.kind || 'idea',
       x: 0, y: 0, tx: 0, ty: 0, pinned: false, el: null,
     };
     node.el = makeNodeEl(node);
@@ -374,6 +426,7 @@ function applyDelta(delta) {
       id: a.id,
       label: String(a.label).slice(0, 40),
       parent,
+      role: a.role || '',
       kind: a.kind === 'question' || a.kind === 'todo' ? a.kind : 'idea',
       x: state.nodes.get(parent) ? state.nodes.get(parent).x : 0,
       y: state.nodes.get(parent) ? state.nodes.get(parent).y : 0,
@@ -534,8 +587,9 @@ function snapshot() {
   return {
     root_id: 'root',
     seq: state.seq,
+    scheme: state.scheme,
     nodes: [...state.nodes.values()].map((n) => ({
-      id: n.id, label: n.label, parent: n.parent || 'root', kind: n.kind || 'idea',
+      id: n.id, label: n.label, parent: n.parent || 'root', role: n.role || '', kind: n.kind || 'idea',
     })),
   };
 }
@@ -547,7 +601,7 @@ async function askServer(text) {
     const r = await fetch('/api/structure', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      
+      body: JSON.stringify({ text, map: snapshot(), scheme: state.scheme }),
       signal: ctrl.signal,
     });
     if (!r.ok) throw new Error('status ' + r.status);
