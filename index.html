@@ -30,6 +30,11 @@
       <p id="empty-text">오른쪽에 무엇이든 적어.<br />지도가 그 자리에서 자란다.</p>
     </div>
 
+    <div id="source" hidden>
+      <div id="source-head"><span id="source-title"></span><button type="button" id="source-close">닫기</button></div>
+      <div id="source-list"></div>
+    </div>
+
     <div id="tools">
       <button type="button" data-act="reset" title="지도를 비운다">초기화</button>
       <button type="button" data-act="fit" title="전체를 화면에 맞춘다">맞춤</button>
@@ -44,12 +49,18 @@
     </header>
     <div id="log"></div>
     <form id="composer" autocomplete="off">
+      <div id="attach-row">
+        <button type="button" id="attach">파일 추가</button>
+        <span id="file-note"></span>
+        <input type="file" id="file" hidden multiple accept=".txt,.md,.markdown,.csv,.json,.html,.htm,.docx,.doc,.rtf,.pdf" />
+      </div>
       <textarea id="input" rows="2" placeholder="생각나는 대로 적어. 문장이든, 메모 뭉치든."></textarea>
       <button id="send" type="submit">보내기</button>
     </form>
   </aside>
 
 </div>
+<script src="vendor/pdf.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /* loop local server. Serves static files and /api/structure (model call). No dependencies. */
 import http from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile, unlink } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -11,10 +12,9 @@ const PORT = Number(process.env.PORT || 4173);
 const MODEL = process.env.MINDLOOP_MODEL || 'deepseek-chat';
 const BASE = process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1';
 
-// Key lookup order: environment variable, then a .env file next to this script.
 function keyFromEnvFile() {
   try {
-    const t = readFileSync(path.join(ROOT, '.env'), 'utf8');
+    const t = readFileSync(path.join(os.homedir(), '.hermes', '.env'), 'utf8');
     const m = t.match(/^\s*DEEPSEEK_API_KEY\s*=\s*(.+)$/m);
     if (!m) return '';
     return m[1].trim().replace(/^["']|["']$/g, '');
@@ -195,6 +195,40 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, 'application/json', JSON.stringify(out));
     } catch (err) {
       return send(res, 502, 'application/json', JSON.stringify({ error: String(err.message || err) }));
+    }
+  }
+
+  if (url.pathname === '/api/extract' && req.method === 'POST') {
+    try {
+      const name = decodeURIComponent(req.headers['x-filename'] || 'file');
+      const ext = path.extname(name).toLowerCase();
+      const buf = await readBuffer(req);
+      if (ext === '.pdf') {
+        return send(res, 415, 'application/json', JSON.stringify({ error: 'pdf는 브라우저에서 읽는다' }));
+      }
+      if (['.txt', '.md', '.markdown', '.csv', '.json', '.html', '.htm'].includes(ext)) {
+        let text = buf.toString('utf8');
+        if (ext === '.html' || ext === '.htm') {
+          text = text
+            .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ');
+        }
+        return send(res, 200, 'application/json', JSON.stringify({ text: text.replace(/\u0000/g, '').trim(), kind: 'text' }));
+      }
+      if (['.docx', '.doc', '.rtf', '.rtfd', '.odt'].includes(ext)) {
+        const tmp = path.join(os.tmpdir(), 'loop-' + Date.now() + ext);
+        await writeFile(tmp, buf);
+        try {
+          const out = execFileSync('/usr/bin/textutil', ['-convert', 'txt', '-stdout', tmp], { maxBuffer: 8_000_000 }).toString('utf8');
+          return send(res, 200, 'application/json', JSON.stringify({ text: out.trim(), kind: 'text' }));
+        } finally {
+          await unlink(tmp).catch(() => {});
+        }
+      }
+      return send(res, 415, 'application/json', JSON.stringify({ error: '지원하지 않는 형식' }));
+    } catch (err) {
+      return send(res, 500, 'application/json', JSON.stringify({ error: String(err.message || err) }));
     }
   }
 

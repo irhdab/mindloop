@@ -11,6 +11,8 @@ const state = {
   busy: false,
   engine: 'local',
   scheme: 'hierarchy',
+  selected: null,
+  turn: 0,
 };
 
 const el = {
@@ -26,6 +28,13 @@ const el = {
   empty: document.getElementById('empty'),
   emptyText: document.getElementById('empty-text'),
   statNodes: document.getElementById('stat-nodes'),
+  attach: document.getElementById('attach'),
+  file: document.getElementById('file'),
+  fileNote: document.getElementById('file-note'),
+  source: document.getElementById('source'),
+  sourceTitle: document.getElementById('source-title'),
+  sourceList: document.getElementById('source-list'),
+  sourceClose: document.getElementById('source-close'),
 };
 
 const SCHEME_HINT = {
@@ -62,10 +71,14 @@ function makeNodeEl(n) {
   d.textContent = n.label;
   d.addEventListener('click', (e) => {
     e.stopPropagation();
-    n.pinned = !n.pinned;
-    if (n.pinned) { n.px = n.x; n.py = n.y; }
-    paint(n);
-    layout();
+    if (state.pinMode) {
+      n.pinned = !n.pinned;
+      if (n.pinned) { n.px = n.x; n.py = n.y; }
+      paint(n);
+      layout();
+      return;
+    }
+    selectNode(n);
   });
   el.nodes.appendChild(d);
   return d;
@@ -90,8 +103,49 @@ function paint(n) {
     n.el.appendChild(s);
   }
   n.el.appendChild(document.createTextNode(n.label));
+  if (n.sources && n.sources.length) {
+    const dot = document.createElement('span');
+    dot.className = 'src';
+    dot.title = '출처 ' + n.sources.length + '개';
+    n.el.appendChild(dot);
+  }
   n.el.className = 'node depth-' + Math.min(n.depth || 0, 4) +
-    (n.pinned ? ' pinned' : '');
+    (n.pinned ? ' pinned' : '') + (state.selected === n.id ? ' selected' : '');
+}
+
+function selectNode(n) {
+  if (state.selected === n.id) { closeSource(); return; }
+  state.selected = n.id;
+  for (const other of state.nodes.values()) paint(other);
+  el.source.hidden = false;
+  el.sourceTitle.textContent = n.label;
+  el.sourceList.textContent = '';
+  const list = n.sources && n.sources.length ? n.sources : [];
+  if (!list.length) {
+    const d = document.createElement('div');
+    d.className = 'src-text';
+    d.textContent = '이 노드에는 아직 출처가 없다.';
+    el.sourceList.appendChild(d);
+  }
+  for (const s of list) {
+    const item = document.createElement('div');
+    item.className = 'src-item';
+    const w = document.createElement('div');
+    w.className = 'src-where';
+    w.textContent = s.where || '';
+    const t = document.createElement('div');
+    t.className = 'src-text';
+    t.textContent = s.text || '';
+    item.appendChild(w);
+    item.appendChild(t);
+    el.sourceList.appendChild(item);
+  }
+}
+
+function closeSource() {
+  state.selected = null;
+  el.source.hidden = true;
+  for (const n of state.nodes.values()) paint(n);
 }
 
 function pulse(n) {
@@ -343,7 +397,7 @@ function saveState() {
       seq: state.seq,
       scheme: state.scheme,
       nodes: [...state.nodes.values()].map((n) => ({
-        id: n.id, label: n.label, parent: n.parent, role: n.role || '', kind: n.kind,
+        id: n.id, label: n.label, parent: n.parent, role: n.role || '', kind: n.kind, sources: n.sources || [],
       })),
     }));
   } catch {}
@@ -362,6 +416,7 @@ function restoreState() {
     const node = {
       id: n.id, label: n.label, parent: n.parent || null, role: n.role || '', kind: n.kind || 'idea',
       x: 0, y: 0, tx: 0, ty: 0, pinned: false, el: null,
+      sources: Array.isArray(n.sources) ? n.sources : [],
     };
     node.el = makeNodeEl(node);
     state.nodes.set(node.id, node);
@@ -408,7 +463,15 @@ function resolveParent(label, proposed) {
   return { parent: proposed, merge: null };
 }
 
-function applyDelta(delta) {
+function attachSource(node, src) {
+  if (!node || !src) return;
+  if (!node.sources) node.sources = [];
+  if (node.sources.some((s) => s.where === src.where)) return;
+  if (node.sources.length >= 6) return;
+  node.sources.push({ kind: src.kind || 'chat', where: src.where || '', text: src.text || '' });
+}
+
+function applyDelta(delta, src) {
   const touched = [];
   const autoMerges = [];
   if (delta.root_label) {
@@ -420,7 +483,7 @@ function applyDelta(delta) {
     if (state.nodes.has(a.id)) continue;
     if (META.has(String(a.label).trim())) continue;
     const res = resolveParent(a.label, state.nodes.has(a.parent_id) ? a.parent_id : 'root');
-    if (res.merge) { autoMerges.push(res.merge); continue; }
+    if (res.merge) { autoMerges.push(res.merge); attachSource(state.nodes.get(res.merge.id), src); continue; }
     const parent = res.parent;
     const n = {
       id: a.id,
@@ -430,8 +493,9 @@ function applyDelta(delta) {
       kind: a.kind === 'question' || a.kind === 'todo' ? a.kind : 'idea',
       x: state.nodes.get(parent) ? state.nodes.get(parent).x : 0,
       y: state.nodes.get(parent) ? state.nodes.get(parent).y : 0,
-      tx: 0, ty: 0, pinned: false, el: null,
+      tx: 0, ty: 0, pinned: false, el: null, sources: [],
     };
+    attachSource(n, src);
     n.el = makeNodeEl(n);
     state.nodes.set(n.id, n);
     touched.push(n);
@@ -454,7 +518,8 @@ function applyDelta(delta) {
   if (autoMerges.length) delta.merges = (delta.merges || []).concat(autoMerges);
 
   for (const g of delta.merges || []) {
-    pulse(state.nodes.get(g.id));
+    const node = state.nodes.get(g.id);
+    if (node) { attachSource(node, src); pulse(node); }
   }
 
   for (const n of touched) pulse(n);
@@ -647,7 +712,7 @@ function pushSys(delta) {
   el.log.scrollTop = el.log.scrollHeight;
 }
 
-async function runStructure(text) {
+async function runStructure(text, src) {
   let delta;
   try {
     if (state.engine !== 'local') delta = await askServer(text);
@@ -665,7 +730,7 @@ async function runStructure(text) {
     if (guess) delta.root_label = guess;
   }
 
-  applyDelta(delta);
+  applyDelta(delta, src);
   return delta;
 }
 
@@ -679,7 +744,7 @@ async function send(text) {
   el.status.textContent = '구조화 중';
   state.turn += 1;
   const src = { kind: 'chat', where: '대화 ' + state.turn, text: t.slice(0, 300) };
-  const delta = await runStructure(t);
+  const delta = await runStructure(t, src);
   pushSys(delta);
   el.status.textContent = '';
   state.busy = false;
@@ -688,7 +753,118 @@ async function send(text) {
 
 /* files */
 
+function pushSysText(text) {
+  const d = document.createElement('div');
+  d.className = 'msg-sys';
+  const b = document.createElement('b');
+  b.textContent = text;
+  d.appendChild(b);
+  el.log.appendChild(d);
+  el.log.scrollTop = el.log.scrollHeight;
+}
 
+function chunkText(text, maxLen = 2200) {
+  const paras = String(text).split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+  const chunks = [];
+  let buf = [];
+  let len = 0;
+  let start = 0;
+  paras.forEach((p, i) => {
+    if (buf.length && len + p.length > maxLen) {
+      chunks.push({ loc: '문단 ' + (start + 1) + '~' + i, text: buf.join('\n\n') });
+      buf = [];
+      len = 0;
+      start = i;
+    }
+    if (p.length > maxLen) {
+      for (let k = 0; k < p.length; k += maxLen) {
+        chunks.push({ loc: '문단 ' + (i + 1), text: p.slice(k, k + maxLen) });
+      }
+      return;
+    }
+    buf.push(p);
+    len += p.length;
+  });
+  if (buf.length) {
+    chunks.push({ loc: '문단 ' + (start + 1) + '~' + paras.length, text: buf.join('\n\n') });
+  }
+  return chunks;
+}
+
+async function pdfPieces(file) {
+  if (!window.pdfjsLib) throw new Error('pdf.js를 불러오지 못했다');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+  const doc = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const pieces = [];
+  const maxPage = Math.min(doc.numPages, 6);
+  for (let i = 1; i <= maxPage; i++) {
+    const page = await doc.getPage(i);
+    const tc = await page.getTextContent();
+    const text = tc.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ').trim();
+    if (!text) continue;
+    for (const c of chunkText(text)) pieces.push({ loc: 'p.' + i + ' ' + c.loc, text: c.text });
+  }
+  return pieces.slice(0, 6);
+}
+
+async function processFile(file) {
+  if (!file || state.busy) return;
+  state.busy = true;
+  el.send.disabled = true;
+  el.fileNote.textContent = file.name;
+  el.status.textContent = '읽는 중';
+  let pieces = [];
+  const name = file.name;
+  try {
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    if (ext === 'pdf') {
+      pieces = await pdfPieces(file);
+    } else {
+      const r = await fetch('/api/extract', {
+        method: 'POST',
+        headers: { 'x-filename': encodeURIComponent(name), 'content-type': 'application/octet-stream' },
+        body: await file.arrayBuffer(),
+      });
+      if (!r.ok) {
+        const j = await r.json().catch(() => ({}));
+        throw new Error(j.error || ('http ' + r.status));
+      }
+      const j = await r.json();
+      pieces = chunkText(j.text || '');
+    }
+  } catch (err) {
+    pushSysText('파일을 읽지 못했다. ' + String(err.message || err));
+    el.fileNote.textContent = '';
+    el.status.textContent = '';
+    state.busy = false;
+    el.send.disabled = false;
+    return;
+  }
+
+  if (!pieces.length) {
+    pushSysText('파일에서 읽을 텍스트가 없다.');
+    el.fileNote.textContent = '';
+    el.status.textContent = '';
+    state.busy = false;
+    el.send.disabled = false;
+    return;
+  }
+
+  let added = 0;
+  let merged = 0;
+  for (let i = 0; i < pieces.length; i++) {
+    el.status.textContent = '반영 중 ' + (i + 1) + '/' + pieces.length;
+    const p = pieces[i];
+    const delta = await runStructure(p.text, { kind: 'file', where: name + ' ' + p.loc, text: p.text.slice(0, 300) });
+    added += (delta.added || []).length;
+    merged += (delta.merges || []).length;
+  }
+  pushSysText(name + ': ' + added + '개 추가, ' + merged + '개 흡수');
+  el.fileNote.textContent = '';
+  el.status.textContent = '';
+  state.busy = false;
+  el.send.disabled = false;
+}
 
 document.getElementById('composer').addEventListener('submit', (e) => {
   e.preventDefault();
@@ -700,6 +876,21 @@ el.input.addEventListener('keydown', (e) => {
     e.preventDefault();
     send(el.input.value);
   }
+});
+
+el.attach.addEventListener('click', () => el.file.click());
+el.file.addEventListener('change', async () => {
+  const files = [...el.file.files];
+  el.file.value = '';
+  for (const f of files) await processFile(f);
+});
+el.sourceClose.addEventListener('click', closeSource);
+
+el.canvas.addEventListener('dragover', (e) => { e.preventDefault(); });
+el.canvas.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) processFile(f);
 });
 
 /* boot */
@@ -755,6 +946,6 @@ async function boot() {
   }
 }
 
-window.__mindloop = { state, send, localStructure, applyDelta, layout, snapshot };
+window.__mindloop = { state, send, localStructure, applyDelta, layout, snapshot, processFile, closeSource };
 
 boot();
